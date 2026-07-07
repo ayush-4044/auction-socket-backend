@@ -6,16 +6,19 @@ const app = express();
 const server = http.createServer(app);
 const io = new Server(server, { cors: { origin: "*", methods: ["GET", "POST"] } });
 
-// --- APPLICATION STATE (In-Memory Database) ---
+let auctionHistory = [];
+let roundCounter = 1;
+
 let auctionState = {
+    roundId: `RND-${roundCounter}`,
     itemId: 'ITM-001',
     itemName: 'Vintage Rolex Daytona',
     basePrice: 500,
     currentBid: 500,
     highestBidder: 'No Bids Yet',
     likes: 0,
-    timeLeft: 60, // seconds
-    status: 'active' // active, sold, waiting
+    timeLeft: 60,
+    status: 'active'
 };
 
 let chatHistory = [];
@@ -26,42 +29,38 @@ let connectedUsers = 0;
 setInterval(() => {
     if (auctionState.status === 'active' && auctionState.timeLeft > 0) {
         auctionState.timeLeft--;
-        // EVENT 1: timerTick (Broadcast time every second)
         io.emit('timerTick', auctionState.timeLeft);
 
         if (auctionState.timeLeft === 0) {
             auctionState.status = 'sold';
-            // EVENT 2: itemSold
             io.emit('itemSold', { winner: auctionState.highestBidder, amount: auctionState.currentBid });
 
-            setTimeout(() => {
-                // EVENT 3: nextItemPreview
-                io.emit('nextItemPreview', 'Next item: Rare Pokemon Card starting in 10s!');
-            }, 5000);
+            // Save the old round data to History
+            auctionHistory.push({
+                roundId: auctionState.roundId,
+                itemId: auctionState.itemId,
+                winner: auctionState.highestBidder,
+                winningBid: auctionState.currentBid,
+                allBidders: { ...topBidders }
+            });
+            console.log(`Round ${auctionState.roundId} Finished. Waiting for Admin to start next.`);
+
         }
     }
 }, 1000);
-
 
 io.on('connection', (socket) => {
     connectedUsers++;
     console.log('User Connected:', socket.id);
 
-    // EVENT 4: joinAuction (Client -> Server)
     socket.on('joinAuction', (username) => {
         socket.username = username || 'Anonymous';
-
-        // EVENT 5: auctionState (Server -> Client: Send initial data)
         socket.emit('auctionState', auctionState);
-
-        // EVENT 6: userJoined (Server -> All Clients)
         io.emit('userJoined', { user: socket.username, totalUsers: connectedUsers });
     });
 
-    // EVENT 7: placeBid (Client -> Server)
     socket.on('placeBid', (bidAmount) => {
         if (auctionState.status !== 'active') {
-            // EVENT 8: bidRejected
             socket.emit('bidRejected', 'Auction is closed!');
             return;
         }
@@ -70,17 +69,12 @@ io.on('connection', (socket) => {
             return;
         }
 
-        // Update State
         auctionState.currentBid = bidAmount;
         auctionState.highestBidder = socket.username;
-        auctionState.timeLeft += 10; // Add 10 seconds on new bid
+        auctionState.timeLeft += 10;
+        topBidders[socket.username] = bidAmount;
 
-        topBidders[socket.username] = bidAmount; // Update leaderboard
-
-        // EVENT 9: bidAccepted (To the bidder only)
         socket.emit('bidAccepted', `You are the highest bidder at $${bidAmount}!`);
-
-        // EVENT 10: newBidUpdate (To everyone)
         io.emit('newBidUpdate', {
             amount: bidAmount,
             bidder: socket.username,
@@ -88,45 +82,56 @@ io.on('connection', (socket) => {
         });
     });
 
-    // EVENT 11: sendChatMessage (Client -> Server)
     socket.on('sendChatMessage', (msg) => {
         const chatObj = { user: socket.username, text: msg, time: new Date().toLocaleTimeString() };
         chatHistory.push(chatObj);
-        if(chatHistory.length > 50) chatHistory.shift(); // Keep last 50
-
-        // EVENT 12: receiveChatMessage (Server -> All)
+        if(chatHistory.length > 50) chatHistory.shift();
         io.emit('receiveChatMessage', chatObj);
     });
 
-    // EVENT 13: userTyping (Client -> Server)
     socket.on('userTyping', () => {
-        // EVENT 14: showTyping (Broadcast to others)
         socket.broadcast.emit('showTyping', socket.username);
     });
 
-    // EVENT 15: likeItem (Client -> Server)
     socket.on('likeItem', () => {
         auctionState.likes++;
-        // EVENT 16: likesUpdated (Server -> All)
         io.emit('likesUpdated', auctionState.likes);
     });
 
-    // EVENT 17: requestLeaderboard (Client -> Server)
     socket.on('requestLeaderboard', () => {
         const sortedBidders = Object.entries(topBidders).sort((a, b) => b[1] - a[1]);
-        // EVENT 18: leaderboardData (Server -> Client)
         socket.emit('leaderboardData', sortedBidders);
     });
 
-    // EVENT 19: adminAnnouncement (Admin to All - Simulated)
     socket.on('triggerAnnouncement', (msg) => {
         io.emit('adminAnnouncement', msg);
     });
 
-    // EVENT 20: disconnect
+    socket.on('startNextRound', () => {
+        if (auctionState.status === 'sold') {
+            roundCounter++;
+            auctionState = {
+                roundId: `RND-${roundCounter}`,
+                itemId: `ITM-00${roundCounter}`,
+                itemName: `Mystery Item ${roundCounter}`,
+                basePrice: 500,
+                currentBid: 500,
+                highestBidder: 'No Bids Yet',
+                likes: 0,
+                timeLeft: 60,
+                status: 'active'
+            };
+            topBidders = {}; // Clear previous bidders
+
+            console.log(`Admin started round ${auctionState.roundId}`);
+            // Broadcast new round details to all Flutter clients
+            io.emit('newRoundStarted', auctionState);
+        }
+    });
+
     socket.on('disconnect', () => {
         connectedUsers--;
-        io.emit('userLeft', { user: socket.username, totalUsers: connectedUsers }); // Bonus event internally handled
+        io.emit('userLeft', { user: socket.username, totalUsers: connectedUsers });
         console.log('User Disconnected:', socket.id);
     });
 });
