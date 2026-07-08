@@ -6,137 +6,198 @@ const app = express();
 const server = http.createServer(app);
 const io = new Server(server, { cors: { origin: "*", methods: ["GET", "POST"] } });
 
-let auctionHistory = [];
-let roundCounter = 1;
-
-let auctionState = {
-    roundId: `RND-${roundCounter}`,
-    itemId: 'ITM-001',
-    itemName: 'Vintage Rolex Daytona',
-    basePrice: 500,
-    currentBid: 500,
-    highestBidder: 'No Bids Yet',
-    likes: 0,
-    timeLeft: 60,
-    status: 'active'
+// ==========================================
+// ADVANCED STATE MANAGEMENT (Multiple Rooms)
+// ==========================================
+const activeAuctions = {
+    'ROOM_ROLEX': {
+        roomId: 'ROOM_ROLEX',
+        itemId: 'ITM-001',
+        itemName: 'Vintage Rolex Daytona',
+        basePrice: 500,
+        currentBid: 500,
+        highestBidder: 'No Bids Yet',
+        likes: 0,
+        timeLeft: 60,
+        status: 'active',
+        chatHistory: [],
+        topBidders: {}
+    },
+    'ROOM_IPHONE': {
+        roomId: 'ROOM_IPHONE',
+        itemId: 'ITM-002',
+        itemName: 'iPhone 16 Pro Max - Sealed',
+        basePrice: 1000,
+        currentBid: 1000,
+        highestBidder: 'No Bids Yet',
+        likes: 0,
+        timeLeft: 120,
+        status: 'active',
+        chatHistory: [],
+        topBidders: {}
+    },
+'ROOM_LAPTOP': {
+        roomId: 'ROOM_LAPTOP',
+        itemId: 'ITM-003',
+        itemName: 'Mac book pro',
+        basePrice: 150000,
+        currentBid: 100000,
+        highestBidder: 'No Bids Yet',
+        likes: 0,
+        timeLeft: 120,
+        status: 'active',
+        chatHistory: [],
+        topBidders: {}
+    },
+    'ROOM_BUDS': {
+        roomId: 'ROOM_HOUSE',
+        itemId: 'ITM-004',
+        itemName: 'Buds pro',
+        basePrice: 10000,
+        currentBid: 5000,
+        highestBidder: 'No Bids Yet',
+        likes: 0,
+        timeLeft: 120,
+        status: 'active',
+        chatHistory: [],
+        topBidders: {}
+    }
 };
 
-let chatHistory = [];
-let topBidders = {};
+// ========================
+// API For Rooms
+// ========================
+
+app.get('/api/rooms', (req, res) => {
+    const roomList = Object.keys(activeAuctions).map(key => {
+        return {
+            roomId: activeAuctions[key].roomId,
+            title: activeAuctions[key].itemName,
+            currentBid: activeAuctions[key].currentBid,
+            status: activeAuctions[key].status
+        };
+    });
+    res.json(roomList);
+});
+
 let connectedUsers = 0;
 
-// Timer Logic (Runs every second)
+// ==========================================
+// GLOBAL TIMER FOR ALL ROOMS
+// ==========================================
+
 setInterval(() => {
-    if (auctionState.status === 'active' && auctionState.timeLeft > 0) {
-        auctionState.timeLeft--;
-        io.emit('timerTick', auctionState.timeLeft);
+    for (const roomId in activeAuctions) {
+        let auction = activeAuctions[roomId];
 
-        if (auctionState.timeLeft === 0) {
-            auctionState.status = 'sold';
-            io.emit('itemSold', { winner: auctionState.highestBidder, amount: auctionState.currentBid });
+        if (auction.status === 'active' && auction.timeLeft > 0) {
+            auction.timeLeft--;
 
-            // Save the old round data to History
-            auctionHistory.push({
-                roundId: auctionState.roundId,
-                itemId: auctionState.itemId,
-                winner: auctionState.highestBidder,
-                winningBid: auctionState.currentBid,
-                allBidders: { ...topBidders }
-            });
-            console.log(`Round ${auctionState.roundId} Finished. Waiting for Admin to start next.`);
+            io.to(roomId).emit('timerTick', auction.timeLeft);
 
+            if (auction.timeLeft === 0) {
+                auction.status = 'sold';
+                io.to(roomId).emit('itemSold', {
+                    winner: auction.highestBidder,
+                    amount: auction.currentBid
+                });
+                console.log(`[${roomId}] Auction Finished. Sold to ${auction.highestBidder}`);
+            }
         }
     }
 }, 1000);
+
 
 io.on('connection', (socket) => {
     connectedUsers++;
     console.log('User Connected:', socket.id);
 
-    socket.on('joinAuction', (username) => {
+    // 1. Join Specific Auction Room
+    socket.on('joinAuctionRoom', ({ username, roomId }) => {
         socket.username = username || 'Anonymous';
-        socket.emit('auctionState', auctionState);
-        io.emit('userJoined', { user: socket.username, totalUsers: connectedUsers });
+        socket.currentRoom = roomId;
+
+        if (activeAuctions[roomId]) {
+            socket.join(roomId); // Socket.IO Room magic!
+
+            // Send current state of THAT specific room
+            socket.emit('auctionState', activeAuctions[roomId]);
+
+            // Announce to others IN THAT ROOM only
+            io.to(roomId).emit('userJoined', { user: socket.username });
+            console.log(`${socket.username} joined ${roomId}`);
+        } else {
+            socket.emit('error', 'Auction room not found!');
+        }
     });
 
+    // 2. Place Bid in Specific Room
     socket.on('placeBid', (bidAmount) => {
-        if (auctionState.status !== 'active') {
+        const roomId = socket.currentRoom;
+        const auction = activeAuctions[roomId];
+
+        if (!auction) return;
+        if (auction.status !== 'active') {
             socket.emit('bidRejected', 'Auction is closed!');
             return;
         }
-        if (bidAmount <= auctionState.currentBid) {
-            socket.emit('bidRejected', `Bid must be higher than $${auctionState.currentBid}`);
+        if (bidAmount <= auction.currentBid) {
+            socket.emit('bidRejected', `Bid must be higher than $${auction.currentBid}`);
             return;
         }
 
-        auctionState.currentBid = bidAmount;
-        auctionState.highestBidder = socket.username;
-        auctionState.timeLeft += 10;
-        topBidders[socket.username] = bidAmount;
+        auction.currentBid = bidAmount;
+        auction.highestBidder = socket.username;
+        auction.timeLeft += 10;
+        auction.topBidders[socket.username] = bidAmount;
 
         socket.emit('bidAccepted', `You are the highest bidder at $${bidAmount}!`);
-        io.emit('newBidUpdate', {
+
+        io.to(roomId).emit('newBidUpdate', {
             amount: bidAmount,
             bidder: socket.username,
-            timeLeft: auctionState.timeLeft
+            timeLeft: auction.timeLeft
         });
     });
 
+    // 3. Room-Specific Chat
     socket.on('sendChatMessage', (msg) => {
-        const chatObj = { user: socket.username, text: msg, time: new Date().toLocaleTimeString() };
-        chatHistory.push(chatObj);
-        if(chatHistory.length > 50) chatHistory.shift();
-        io.emit('receiveChatMessage', chatObj);
+        const roomId = socket.currentRoom;
+        if (activeAuctions[roomId]) {
+            const chatObj = { user: socket.username, text: msg, time: new Date().toLocaleTimeString() };
+            activeAuctions[roomId].chatHistory.push(chatObj);
+
+            io.to(roomId).emit('receiveChatMessage', chatObj);
+        }
     });
 
-    socket.on('userTyping', () => {
-        socket.broadcast.emit('showTyping', socket.username);
-    });
-
-    socket.on('likeItem', () => {
-        auctionState.likes++;
-        io.emit('likesUpdated', auctionState.likes);
-    });
-
-    socket.on('requestLeaderboard', () => {
-        const sortedBidders = Object.entries(topBidders).sort((a, b) => b[1] - a[1]);
-        socket.emit('leaderboardData', sortedBidders);
-    });
-
-    socket.on('triggerAnnouncement', (msg) => {
-        io.emit('adminAnnouncement', msg);
-    });
-
-    socket.on('startNextRound', () => {
-        if (auctionState.status === 'sold') {
-            roundCounter++;
-            auctionState = {
-                roundId: `RND-${roundCounter}`,
-                itemId: `ITM-00${roundCounter}`,
-                itemName: `Mystery Item ${roundCounter}`,
-                basePrice: 500,
-                currentBid: 500,
+    // 4. Admin Event: Start Next Round for a Specific Room
+    socket.on('startNextRound', (roomId) => {
+        if (activeAuctions[roomId] && activeAuctions[roomId].status === 'sold') {
+            activeAuctions[roomId] = {
+                ...activeAuctions[roomId],
+                itemId: `ITM-${Math.floor(Math.random() * 1000)}`,
+                itemName: `Mystery Box for ${roomId}`,
+                currentBid: activeAuctions[roomId].basePrice,
                 highestBidder: 'No Bids Yet',
-                likes: 0,
                 timeLeft: 60,
-                status: 'active'
+                status: 'active',
+                topBidders: {},
+                chatHistory: []
             };
-            topBidders = {}; // Clear previous bidders
 
-            console.log(`Admin started round ${auctionState.roundId}`);
-            // Broadcast new round details to all Flutter clients
-            io.emit('newRoundStarted', auctionState);
+            console.log(`Admin restarted ${roomId}`);
+            io.to(roomId).emit('newRoundStarted', activeAuctions[roomId]);
         }
     });
 
     socket.on('disconnect', () => {
         connectedUsers--;
-        io.emit('userLeft', { user: socket.username, totalUsers: connectedUsers });
         console.log('User Disconnected:', socket.id);
     });
 });
 
 const PORT = process.env.PORT || 3000;
 server.listen(PORT, () => {
-    console.log(`🚀 Live Auction Server running on http://localhost:${PORT}`);
+    console.log(`🚀 Multi-Room Auction Server running on http://localhost:${PORT}`);
 });
